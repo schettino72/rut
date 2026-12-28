@@ -1,11 +1,19 @@
+import os
 import subprocess
 import sys
 import unittest
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
+from unittest.mock import patch
 from rich.console import Console
 from rich.text import Text
-from rutlib.output import _clean_traceback, _colorize_diff, _test_header
-from rutlib.output import RichTestResult, RichTestRunner
+from rutlib.output import (
+    _clean_traceback,
+    _colorize_diff,
+    _resolve_glyphs,
+    _test_header,
+    RichTestResult,
+    RichTestRunner,
+)
 
 
 class TestCleanTraceback(unittest.TestCase):
@@ -564,3 +572,132 @@ class TestShortTestSummary(unittest.TestCase):
         output = self._run_suite(_Fail1, _Fail2)
         self.assertIn('1 != 2', output)
         self.assertIn('3 != 4', output)
+
+
+class TestOutputEncoding(unittest.TestCase):
+    """Tests for UTF-8 fd wrapper and ASCII glyph fallback on narrow encodings."""
+
+    def _run_full_suite(self, encoding, verbose=True):
+        raw = BytesIO()
+        stream = TextIOWrapper(raw, encoding=encoding)
+        runner = RichTestRunner(
+            buffer=True,
+            verbose=verbose,
+            uptodate_modules={'test_cached': 3},
+            module_order=['test_cached', __name__],
+        )
+        runner.console.file.close()
+        runner.console = Console(file=stream, width=80)
+
+        class _Mixed(unittest.TestCase):
+            def test_pass(self):
+                pass
+
+            def test_fail(self):
+                self.fail("boom")
+
+            def test_err(self):
+                raise RuntimeError("kaboom")
+
+            @unittest.skip("not now")
+            def test_skip(self):
+                pass
+
+        suite = unittest.TestSuite([
+            _Mixed('test_pass'),
+            _Mixed('test_fail'),
+            _Mixed('test_err'),
+            _Mixed('test_skip'),
+        ])
+        runner.run(suite)
+        stream.flush()
+        output = raw.getvalue().decode(encoding)
+        stream.close()
+        return output
+
+    def test_runner_fd_wrapper_uses_utf8_with_replace(self):
+        with patch('locale.getpreferredencoding', return_value='cp1252'):
+            runner = RichTestRunner(buffer=False)
+            try:
+                self.assertEqual(runner.console.file.encoding.lower(), 'utf-8')
+                self.assertEqual(runner.console.file.errors, 'replace')
+            finally:
+                runner.console.file.close()
+
+    def test_cp1252_stream_falls_back_to_ascii_verbose(self):
+        output = self._run_full_suite('cp1252', verbose=True)
+        self.assertIn('OK', output)
+        self.assertIn('X', output)
+        self.assertIn('SKIP', output)
+        self.assertIn('* ', output)
+        self.assertIn('3 up-to-date', output)
+        self.assertIn('SHORT TEST SUMMARY', output)
+        self.assertIn('--', output)
+        for ch in ('✔', '✖', '⚡', '─'):
+            self.assertNotIn(ch, output)
+
+    def test_cp1252_stream_falls_back_to_ascii_dot_mode(self):
+        output = self._run_full_suite('cp1252', verbose=False)
+        self.assertIn('* 3 up-to-date', output)
+        self.assertIn('SHORT TEST SUMMARY', output)
+        self.assertIn('--', output)
+        for ch in ('✔', '✖', '⚡', '─'):
+            self.assertNotIn(ch, output)
+
+    def test_ascii_stream_falls_back_to_ascii(self):
+        output = self._run_full_suite('ascii', verbose=True)
+        self.assertIn('OK', output)
+        self.assertIn('X', output)
+        self.assertIn('SKIP', output)
+        self.assertIn('* ', output)
+        self.assertIn('--', output)
+
+    def test_utf8_stream_keeps_unicode_glyphs(self):
+        output = self._run_full_suite('utf-8', verbose=True)
+        self.assertIn('✔', output)
+        self.assertIn('✖', output)
+        self.assertIn('⚡', output)
+        self.assertIn('─', output)
+
+    def test_resolve_glyphs_handles_missing_or_unknown_encoding(self):
+        class _FakeConsole:
+            encoding = None
+
+        self.assertEqual(
+            _resolve_glyphs(_FakeConsole()),
+            {'pass_mark': 'OK', 'fail_mark': 'X', 'uptodate': '*', 'dash': '-'},
+        )
+        _FakeConsole.encoding = 'not-a-real-codec'
+        self.assertEqual(
+            _resolve_glyphs(_FakeConsole()),
+            {'pass_mark': 'OK', 'fail_mark': 'X', 'uptodate': '*', 'dash': '-'},
+        )
+
+    def test_piped_subprocess_with_cp1252_and_pythonutf8_disabled(self):
+        env = os.environ.copy()
+        env['PYTHONUTF8'] = '0'
+        env['PYTHONIOENCODING'] = 'cp1252'
+        env['PYTHONPATH'] = 'src'
+        proc = subprocess.run(
+            [
+                sys.executable,
+                '-m',
+                'rutlib',
+                '-v',
+                'tests/samples/discovery/sample_one.py',
+            ],
+            env=env,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=(
+                f"Expected exit code 0, got {proc.returncode}\n"
+                f"stderr:\n{proc.stderr.decode('utf-8', errors='replace')}"
+            ),
+        )
+        self.assertNotIn(b'UnicodeEncodeError', proc.stderr)
+        stdout_text = proc.stdout.decode('utf-8', errors='replace')
+        self.assertIn('2 passed', stdout_text)

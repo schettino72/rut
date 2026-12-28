@@ -166,12 +166,39 @@ def _append_highlighted(result, content_line, pointer_line, base_style, highligh
     result.append('\n', style=base_style)
 
 
-def _test_header(test_id, label, width):
+_GLYPHS = {
+    "pass_mark": ("✔", "OK"),
+    "fail_mark": ("✖", "X"),
+    "uptodate": ("⚡", "*"),
+    "dash": ("─", "-"),
+}
+
+
+def _can_encode(text, encoding):
+    """Return True if text can be encoded with encoding without error."""
+    if not encoding:
+        return False
+    try:
+        text.encode(encoding)
+        return True
+    except (UnicodeEncodeError, LookupError):
+        return False
+
+
+def _resolve_glyphs(console):
+    """Resolve output glyphs, falling back to ASCII when console encoding lacks them."""
+    encoding = getattr(console, "encoding", None)
+    return {
+        name: unicode_glyph if _can_encode(unicode_glyph, encoding) else ascii_glyph
+        for name, (unicode_glyph, ascii_glyph) in _GLYPHS.items()
+    }
+
+
+def _test_header(test_id, label, width, dash="─"):
     """Build a rule-style header line.
 
     ── test_module ──────── TestClass.test_method ──────── FAIL ──
     """
-    dash = "─"
     style = "red"
 
     # Split test_id into module name and Class.method
@@ -210,6 +237,7 @@ class RichTestResult(unittest.TestResult):
         super().__init__()
         self.console = console
         self.verbose = verbose
+        self._glyphs = _resolve_glyphs(console)
         self._original_handler_streams = {}
         self._current_module = None
         self._current_module_path = None
@@ -318,11 +346,16 @@ class RichTestResult(unittest.TestResult):
         self._tests_done += count
         self._printed_uptodate.add(module)
         path = self._module_path(module)
+        uptodate_glyph = self._glyphs["uptodate"]
         if self.verbose:
-            self.console.print(Text("⚡ ", style="yellow").append(path).append(f" ({count} up-to-date)", style="yellow"))
+            self.console.print(
+                Text(f"{uptodate_glyph} ", style="yellow")
+                .append(path)
+                .append(f" ({count} up-to-date)", style="yellow")
+            )
         else:
             line = Text(path + " ", style="dim")
-            line.append(f"⚡ {count} up-to-date", style="yellow")
+            line.append(f"{uptodate_glyph} {count} up-to-date", style="yellow")
             if self._total_tests > 0:
                 pct = int(self._tests_done / self._total_tests * 100)
                 pct_str = f" [{pct:3d}%]"
@@ -383,7 +416,8 @@ class RichTestResult(unittest.TestResult):
         super().addSuccess(test)
         if self.verbose:
             self._check_module_verbose(test)
-            self.console.print(f"[green]✔[/green] {test.id()}")
+            mark = self._glyphs["pass_mark"]
+            self.console.print(f"[green]{mark}[/green] {test.id()}")
         else:
             self._add_dot(test, ".", "green")
 
@@ -392,7 +426,8 @@ class RichTestResult(unittest.TestResult):
         self._save_fd_output(test)
         if self.verbose:
             self._check_module_verbose(test)
-            self.console.print(f"[bold red]✖[/bold red] {test.id()}")
+            mark = self._glyphs["fail_mark"]
+            self.console.print(f"[bold red]{mark}[/bold red] {test.id()}")
         else:
             self._add_dot(test, "F", "bold red")
 
@@ -401,7 +436,8 @@ class RichTestResult(unittest.TestResult):
         self._save_fd_output(test)
         if self.verbose:
             self._check_module_verbose(test)
-            self.console.print(f"[bold red]✖[/bold red] {test.id()}")
+            mark = self._glyphs["fail_mark"]
+            self.console.print(f"[bold red]{mark}[/bold red] {test.id()}")
         else:
             self._add_dot(test, "E", "bold red")
 
@@ -417,14 +453,15 @@ class RichTestResult(unittest.TestResult):
         if not self.errors and not self.failures:
             return
         width = self.console.width or 80
+        dash = self._glyphs["dash"]
         self.console.print()
         for test, err in self.errors:
-            self.console.print(_test_header(test.id(), "ERROR", width))
+            self.console.print(_test_header(test.id(), "ERROR", width, dash=dash))
             cleaned = _clean_traceback(err)
             self.console.print(_colorize_diff(cleaned, verbose=self.verbose))
             self._print_fd_captures(test)
         for test, err in self.failures:
-            self.console.print(_test_header(test.id(), "FAIL", width))
+            self.console.print(_test_header(test.id(), "FAIL", width, dash=dash))
             cleaned = _clean_traceback(err)
             self.console.print(_colorize_diff(cleaned, verbose=self.verbose))
             self._print_fd_captures(test)
@@ -434,9 +471,9 @@ class RichTestResult(unittest.TestResult):
             remaining = max(width - len(label), 4)
             left_dashes = remaining // 2
             right_dashes = remaining - left_dashes
-            header = Text("─" * left_dashes, style="dim")
+            header = Text(dash * left_dashes, style="dim")
             header.append(label, style="bold")
-            header.append("─" * right_dashes, style="dim")
+            header.append(dash * right_dashes, style="dim")
             self.console.print(header)
             n = 0
             for test, err in self.errors:
@@ -460,7 +497,9 @@ class RichTestRunner:
         self.module_order = module_order or []
         # Dup stdout fd so console output bypasses fd-level capture (dup2 won't affect this fd)
         console_fd = os.dup(sys.__stdout__.fileno())
-        self.console = Console(file=os.fdopen(console_fd, 'w'))
+        self.console = Console(
+            file=os.fdopen(console_fd, 'w', encoding='utf-8', errors='replace')
+        )
 
     def run(self, suite):
         result = RichTestResult(self.console, self.buffer, verbose=self.verbose)
@@ -508,12 +547,13 @@ class RichTestRunner:
         left = remaining // 2
         right = remaining - left
 
+        dash = result._glyphs["dash"]
         line = Text()
-        line.append("─" * left, style=dash_style)
+        line.append(dash * left, style=dash_style)
         line.append(" ")
         line.append_text(center)
         line.append(" ")
-        line.append("─" * right, style=dash_style)
+        line.append(dash * right, style=dash_style)
         self.console.print(Text("\n").append_text(line))
 
         return result
