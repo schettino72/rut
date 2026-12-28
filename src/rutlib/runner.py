@@ -15,6 +15,7 @@ import warnings
 from import_deps import ModuleSet, topological_sort, get_all_imports
 from rich import print
 from rich.panel import Panel
+from rich.text import Text
 
 from .cache import get_modified_files
 from .output import _safe_str
@@ -87,13 +88,15 @@ class WarningCollector:
     def print_warnings(self):
         if self.collected:
             encoding = getattr(sys.stdout, "encoding", None)
+            body = Text()
+            for i, w in enumerate(self.collected):
+                if i > 0:
+                    body.append("\n")
+                body.append(w[1].__name__, style="yellow")
+                body.append(f": {_safe_str(w[0], encoding)} at ")
+                body.append(f"{_safe_str(str(w[2]), encoding)}:{w[3]}", style="cyan")
             print(Panel(
-                '\n'.join(
-                    f"[yellow]{w[1].__name__}[/yellow]: "
-                    f"{_safe_str(w[0], encoding)} at "
-                    f"[cyan]{_safe_str(str(w[2]), encoding)}:{w[3]}[/cyan]"
-                    for w in self.collected
-                ),
+                body,
                 title="[bold yellow]Collected Warnings[/bold yellow]",
                 expand=False,
             ))

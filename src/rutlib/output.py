@@ -308,8 +308,9 @@ class RichTestResult(unittest.TestResult):
                     (self._stderr_buffer, self._original_stderr),
                 ):
                     text = buf.getvalue()
-                    if text:
-                        safe = _safe_str(text, getattr(orig, "encoding", None))
+                    encoding = getattr(orig, "encoding", None)
+                    if text and encoding:
+                        safe = _safe_str(text, encoding)
                         if safe != text:
                             buf.seek(0)
                             buf.truncate()
@@ -439,13 +440,13 @@ class RichTestResult(unittest.TestResult):
         stdout, stderr = captures
         if stdout:
             self.console.print(Panel(
-                self._safe(stdout.rstrip('\n')),
+                Text(self._safe(stdout.rstrip('\n'))),
                 title="Captured stdout (fd)",
                 border_style="dim",
             ))
         if stderr:
             self.console.print(Panel(
-                self._safe(stderr.rstrip('\n')),
+                Text(self._safe(stderr.rstrip('\n'))),
                 title="Captured stderr (fd)",
                 border_style="dim red",
             ))
@@ -455,7 +456,9 @@ class RichTestResult(unittest.TestResult):
         if self.verbose:
             self._check_module_verbose(test)
             mark = self._glyphs["pass_mark"]
-            self.console.print(f"[green]{mark}[/green] {self._safe(test.id())}")
+            self.console.print(
+                Text.assemble((mark, "green"), f" {self._safe(test.id())}")
+            )
         else:
             self._add_dot(test, ".", "green")
 
@@ -465,7 +468,9 @@ class RichTestResult(unittest.TestResult):
         if self.verbose:
             self._check_module_verbose(test)
             mark = self._glyphs["fail_mark"]
-            self.console.print(f"[bold red]{mark}[/bold red] {self._safe(test.id())}")
+            self.console.print(
+                Text.assemble((mark, "bold red"), f" {self._safe(test.id())}")
+            )
         else:
             self._add_dot(test, "F", "bold red")
 
@@ -475,7 +480,9 @@ class RichTestResult(unittest.TestResult):
         if self.verbose:
             self._check_module_verbose(test)
             mark = self._glyphs["fail_mark"]
-            self.console.print(f"[bold red]{mark}[/bold red] {self._safe(test.id())}")
+            self.console.print(
+                Text.assemble((mark, "bold red"), f" {self._safe(test.id())}")
+            )
         else:
             self._add_dot(test, "E", "bold red")
 
@@ -485,7 +492,9 @@ class RichTestResult(unittest.TestResult):
             self._check_module_verbose(test)
             safe_id = self._safe(test.id())
             safe_reason = self._safe(str(reason))
-            self.console.print(f"[yellow]SKIP[/yellow] {safe_id}: {safe_reason}")
+            self.console.print(
+                Text.assemble(("SKIP", "yellow"), f" {safe_id}: {safe_reason}")
+            )
         else:
             self._add_dot(test, "s", "yellow")
 

@@ -30,12 +30,12 @@ def find_package_root():
 
 
 def _configure_stdio():
-    """Ensure stdout/stderr never raise UnicodeEncodeError on narrow encodings."""
+    """Ensure stdout/stderr use UTF-8 with replace errors on narrow streams."""
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if callable(reconfigure):
             try:
-                reconfigure(errors="replace")
+                reconfigure(encoding="utf-8", errors="replace")
             except (AttributeError, ValueError, OSError):
                 pass
 

@@ -769,8 +769,8 @@ class TestOutputEncoding(unittest.TestCase):
                 pass
 
             def test_中文_fail(self):
-                os.write(1, "fd标准输出: 中文\n".encode('utf-8'))
-                os.write(2, "fd错误输出: 中文\n".encode('utf-8'))
+                os.write(1, "fd标准输出: 中文\n".encode())
+                os.write(2, "fd错误输出: 中文\n".encode())
                 self.fail("断言失败: 中文")
 
         suite = unittest.TestSuite([
@@ -803,3 +803,90 @@ class TestOutputEncoding(unittest.TestCase):
         warn_stream.close()
         self.assertIn('Collected Warnings', warn_output)
         self.assertIn('RuntimeWarning', warn_output)
+
+    def test_piped_subprocess_non_ascii_path_produces_uniform_utf8(self):
+        src_dir = str(pathlib.Path(__file__).resolve().parent.parent / 'src')
+        env = os.environ.copy()
+        env['PYTHONUTF8'] = '0'
+        env['PYTHONIOENCODING'] = 'cp1252'
+        env['PYTHONPATH'] = src_dir
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cafe_dir = pathlib.Path(tmp_dir) / 'café'
+            cafe_dir.mkdir()
+            test_file = cafe_dir / 'test_cafe.py'
+            test_file.write_text(
+                'import unittest\n\n'
+                'class CafeTests(unittest.TestCase):\n'
+                '    def test_ok(self):\n'
+                '        self.assertTrue(True)\n',
+                encoding='utf-8',
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    '-m',
+                    'rutlib',
+                    '-v',
+                    '--test-base-dir',
+                    str(cafe_dir),
+                    str(test_file),
+                ],
+                cwd=tmp_dir,
+                env=env,
+                capture_output=True,
+                check=False,
+            )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=(
+                f"Expected exit code 0, got {proc.returncode}\n"
+                f"stderr:\n{proc.stderr.decode('utf-8', errors='replace')}"
+            ),
+        )
+        self.assertNotIn(b'UnicodeEncodeError', proc.stderr)
+        stdout_text = proc.stdout.decode('utf-8', errors='strict')
+        self.assertIn('café', stdout_text)
+        self.assertIn('✔', stdout_text)
+        self.assertIn('1 passed', stdout_text)
+
+    def test_rich_emoji_shortcodes_do_not_crash_strict_cp1252_stream(self):
+        raw = BytesIO()
+        stream = TextIOWrapper(raw, encoding='cp1252', errors='strict')
+        runner = RichTestRunner(buffer=True, verbose=True)
+        runner.console.file.close()
+        runner.console = Console(file=stream, width=80)
+
+        class _EmojiCases(unittest.TestCase):
+            @unittest.skip("launch :rocket: later")
+            def test_skip_emoji(self):
+                pass
+
+            def test_fail_emoji(self):
+                os.write(1, b"stdout :rocket: output\n")
+                os.write(2, b"stderr :rocket: output\n")
+                self.fail("boom :rocket:")
+
+        suite = unittest.TestSuite([
+            _EmojiCases('test_skip_emoji'),
+            _EmojiCases('test_fail_emoji'),
+        ])
+        result = runner.run(suite)
+        stream.flush()
+        output = raw.getvalue().decode('cp1252')
+        stream.close()
+
+        self.assertEqual(len(result.skipped), 1)
+        self.assertEqual(len(result.failures), 1)
+        self.assertIn(':rocket:', output)
+
+        warn_raw = BytesIO()
+        warn_stream = TextIOWrapper(warn_raw, encoding='cp1252', errors='strict')
+        wc = WarningCollector()
+        wc.collected = [("watch out :rocket:", RuntimeWarning, "test_emoji.py", 10)]
+        with patch('sys.stdout', warn_stream):
+            wc.print_warnings()
+            warn_stream.flush()
+        warn_output = warn_raw.getvalue().decode('cp1252')
+        warn_stream.close()
+        self.assertIn(':rocket:', warn_output)
