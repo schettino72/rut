@@ -185,6 +185,19 @@ def _can_encode(text, encoding):
         return False
 
 
+def _safe_str(text, encoding):
+    """Return text safe to encode with encoding, escaping unencodable characters."""
+    if not encoding:
+        return text.encode("ascii", errors="backslashreplace").decode("ascii")
+    try:
+        text.encode(encoding)
+        return text
+    except UnicodeEncodeError:
+        return text.encode(encoding, errors="backslashreplace").decode(encoding)
+    except LookupError:
+        return text.encode("ascii", errors="backslashreplace").decode("ascii")
+
+
 def _resolve_glyphs(console):
     """Resolve output glyphs, falling back to ASCII when console encoding lacks them."""
     encoding = getattr(console, "encoding", None)
@@ -272,6 +285,10 @@ class RichTestResult(unittest.TestResult):
             os.dup2(self._stdout_fd_tmp.fileno(), 1)
             os.dup2(self._stderr_fd_tmp.fileno(), 2)
 
+    def _safe(self, text):
+        """Return text safe for self.console's encoding."""
+        return _safe_str(text, getattr(self.console, "encoding", None))
+
     def _restoreStdout(self):
         if self.buffer:
             # Restore OS file descriptors before Python-level restore
@@ -285,7 +302,28 @@ class RichTestResult(unittest.TestResult):
                 if id(handler) in self._original_handler_streams:
                     handler.stream = self._original_handler_streams[id(handler)]
             self._original_handler_streams.clear()
-        super()._restoreStdout()
+            if self._mirrorOutput:
+                for buf, orig in (
+                    (self._stdout_buffer, self._original_stdout),
+                    (self._stderr_buffer, self._original_stderr),
+                ):
+                    text = buf.getvalue()
+                    if text:
+                        safe = _safe_str(text, getattr(orig, "encoding", None))
+                        if safe != text:
+                            buf.seek(0)
+                            buf.truncate()
+                            buf.write(safe)
+        try:
+            super()._restoreStdout()
+        finally:
+            if self.buffer:
+                sys.stdout = self._original_stdout
+                sys.stderr = self._original_stderr
+                self._stdout_buffer.seek(0)
+                self._stdout_buffer.truncate()
+                self._stderr_buffer.seek(0)
+                self._stderr_buffer.truncate()
 
     def _module_path(self, module_name):
         """Get relative file path for a module."""
@@ -304,7 +342,7 @@ class RichTestResult(unittest.TestResult):
             self._flush_dots()
             self._print_uptodate_before(module)
             self._current_module = module
-            self._current_module_path = self._module_path(module)
+            self._current_module_path = self._safe(self._module_path(module))
             self._dot_count = 0
             self._line_col = len(self._current_module_path) + 1
             self.console.print(Text(self._current_module_path + " ", style="dim"), end="")
@@ -345,7 +383,7 @@ class RichTestResult(unittest.TestResult):
         count = self._uptodate_modules[module]
         self._tests_done += count
         self._printed_uptodate.add(module)
-        path = self._module_path(module)
+        path = self._safe(self._module_path(module))
         uptodate_glyph = self._glyphs["uptodate"]
         if self.verbose:
             self.console.print(
@@ -401,13 +439,13 @@ class RichTestResult(unittest.TestResult):
         stdout, stderr = captures
         if stdout:
             self.console.print(Panel(
-                stdout.rstrip('\n'),
+                self._safe(stdout.rstrip('\n')),
                 title="Captured stdout (fd)",
                 border_style="dim",
             ))
         if stderr:
             self.console.print(Panel(
-                stderr.rstrip('\n'),
+                self._safe(stderr.rstrip('\n')),
                 title="Captured stderr (fd)",
                 border_style="dim red",
             ))
@@ -417,7 +455,7 @@ class RichTestResult(unittest.TestResult):
         if self.verbose:
             self._check_module_verbose(test)
             mark = self._glyphs["pass_mark"]
-            self.console.print(f"[green]{mark}[/green] {test.id()}")
+            self.console.print(f"[green]{mark}[/green] {self._safe(test.id())}")
         else:
             self._add_dot(test, ".", "green")
 
@@ -427,7 +465,7 @@ class RichTestResult(unittest.TestResult):
         if self.verbose:
             self._check_module_verbose(test)
             mark = self._glyphs["fail_mark"]
-            self.console.print(f"[bold red]{mark}[/bold red] {test.id()}")
+            self.console.print(f"[bold red]{mark}[/bold red] {self._safe(test.id())}")
         else:
             self._add_dot(test, "F", "bold red")
 
@@ -437,7 +475,7 @@ class RichTestResult(unittest.TestResult):
         if self.verbose:
             self._check_module_verbose(test)
             mark = self._glyphs["fail_mark"]
-            self.console.print(f"[bold red]{mark}[/bold red] {test.id()}")
+            self.console.print(f"[bold red]{mark}[/bold red] {self._safe(test.id())}")
         else:
             self._add_dot(test, "E", "bold red")
 
@@ -445,7 +483,9 @@ class RichTestResult(unittest.TestResult):
         super().addSkip(test, reason)
         if self.verbose:
             self._check_module_verbose(test)
-            self.console.print(f"[yellow]SKIP[/yellow] {test.id()}: {reason}")
+            safe_id = self._safe(test.id())
+            safe_reason = self._safe(str(reason))
+            self.console.print(f"[yellow]SKIP[/yellow] {safe_id}: {safe_reason}")
         else:
             self._add_dot(test, "s", "yellow")
 
@@ -456,13 +496,15 @@ class RichTestResult(unittest.TestResult):
         dash = self._glyphs["dash"]
         self.console.print()
         for test, err in self.errors:
-            self.console.print(_test_header(test.id(), "ERROR", width, dash=dash))
-            cleaned = _clean_traceback(err)
+            safe_id = self._safe(test.id())
+            self.console.print(_test_header(safe_id, "ERROR", width, dash=dash))
+            cleaned = self._safe(_clean_traceback(err))
             self.console.print(_colorize_diff(cleaned, verbose=self.verbose))
             self._print_fd_captures(test)
         for test, err in self.failures:
-            self.console.print(_test_header(test.id(), "FAIL", width, dash=dash))
-            cleaned = _clean_traceback(err)
+            safe_id = self._safe(test.id())
+            self.console.print(_test_header(safe_id, "FAIL", width, dash=dash))
+            cleaned = self._safe(_clean_traceback(err))
             self.console.print(_colorize_diff(cleaned, verbose=self.verbose))
             self._print_fd_captures(test)
         if len(self.errors) + len(self.failures) > 1:
@@ -478,13 +520,13 @@ class RichTestResult(unittest.TestResult):
             n = 0
             for test, err in self.errors:
                 n += 1
-                exc_line = err.strip().splitlines()[-1]
-                self.console.print(Text(f"({n}) ", style="dim") + Text(test.id()))
+                exc_line = self._safe(err.strip().splitlines()[-1])
+                self.console.print(Text(f"({n}) ", style="dim") + Text(self._safe(test.id())))
                 self.console.print(_colorize_exc_line(exc_line))
             for test, err in self.failures:
                 n += 1
-                exc_line = err.strip().splitlines()[-1]
-                self.console.print(Text(f"({n}) ", style="dim") + Text(test.id()))
+                exc_line = self._safe(err.strip().splitlines()[-1])
+                self.console.print(Text(f"({n}) ", style="dim") + Text(self._safe(test.id())))
                 self.console.print(_colorize_exc_line(exc_line))
 
 

@@ -17,6 +17,7 @@ from rich import print
 from rich.panel import Panel
 
 from .cache import get_modified_files
+from .output import _safe_str
 
 
 class RutError(Exception):
@@ -85,9 +86,12 @@ class WarningCollector:
 
     def print_warnings(self):
         if self.collected:
+            encoding = getattr(sys.stdout, "encoding", None)
             print(Panel(
                 '\n'.join(
-                    f"[yellow]{w[1].__name__}[/yellow]: {w[0]} at [cyan]{w[2]}:{w[3]}[/cyan]"
+                    f"[yellow]{w[1].__name__}[/yellow]: "
+                    f"{_safe_str(w[0], encoding)} at "
+                    f"[cyan]{_safe_str(str(w[2]), encoding)}:{w[3]}[/cyan]"
                     for w in self.collected
                 ),
                 title="[bold yellow]Collected Warnings[/bold yellow]",

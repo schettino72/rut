@@ -1,6 +1,8 @@
 import os
+import pathlib
 import subprocess
 import sys
+import tempfile
 import unittest
 from io import BytesIO, StringIO, TextIOWrapper
 from unittest.mock import patch
@@ -14,6 +16,7 @@ from rutlib.output import (
     RichTestResult,
     RichTestRunner,
 )
+from rutlib.runner import WarningCollector
 
 
 class TestCleanTraceback(unittest.TestCase):
@@ -674,22 +677,29 @@ class TestOutputEncoding(unittest.TestCase):
         )
 
     def test_piped_subprocess_with_cp1252_and_pythonutf8_disabled(self):
+        src_dir = str(pathlib.Path(__file__).resolve().parent.parent / 'src')
         env = os.environ.copy()
         env['PYTHONUTF8'] = '0'
         env['PYTHONIOENCODING'] = 'cp1252'
-        env['PYTHONPATH'] = 'src'
-        proc = subprocess.run(
-            [
-                sys.executable,
-                '-m',
-                'rutlib',
-                '-v',
-                'tests/samples/discovery/sample_one.py',
-            ],
-            env=env,
-            capture_output=True,
-            check=False,
-        )
+        env['PYTHONPATH'] = src_dir
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            test_file = pathlib.Path(tmp_dir) / 'test_sample.py'
+            test_file.write_text(
+                'import unittest\n\n'
+                'class SampleTests(unittest.TestCase):\n'
+                '    def test_one(self):\n'
+                '        self.assertTrue(True)\n\n'
+                '    def test_two(self):\n'
+                '        self.assertTrue(True)\n',
+                encoding='utf-8',
+            )
+            proc = subprocess.run(
+                [sys.executable, '-m', 'rutlib', '-v', str(test_file)],
+                cwd=tmp_dir,
+                env=env,
+                capture_output=True,
+                check=False,
+            )
         self.assertEqual(
             proc.returncode,
             0,
@@ -699,5 +709,97 @@ class TestOutputEncoding(unittest.TestCase):
             ),
         )
         self.assertNotIn(b'UnicodeEncodeError', proc.stderr)
-        stdout_text = proc.stdout.decode('utf-8', errors='replace')
+        stdout_text = proc.stdout.decode('utf-8', errors='strict')
+        self.assertIn('✔', stdout_text)
         self.assertIn('2 passed', stdout_text)
+
+    def test_failing_test_non_ascii_stdout_restores_strict_cp1252_stdio(self):
+        out_raw = BytesIO()
+        err_raw = BytesIO()
+        strict_out = TextIOWrapper(out_raw, encoding='cp1252', errors='strict')
+        strict_err = TextIOWrapper(err_raw, encoding='cp1252', errors='strict')
+        console_raw = BytesIO()
+        console_stream = TextIOWrapper(console_raw, encoding='cp1252', errors='strict')
+
+        class _ChineseFail(unittest.TestCase):
+            def test_chinese_output(self):
+                print("中文标准输出")
+                print("中文错误输出", file=sys.stderr)
+                self.fail("失败信息: 中文")
+
+        runner = RichTestRunner(buffer=True, verbose=True)
+        runner.console.file.close()
+        runner.console = Console(file=console_stream, width=80)
+
+        saved_out, saved_err = sys.stdout, sys.stderr
+        try:
+            sys.stdout = strict_out
+            sys.stderr = strict_err
+            result = runner.run(unittest.TestSuite([_ChineseFail('test_chinese_output')]))
+            self.assertIs(sys.stdout, strict_out)
+            self.assertIs(sys.stderr, strict_err)
+        finally:
+            sys.stdout = saved_out
+            sys.stderr = saved_err
+
+        self.assertEqual(len(result.failures), 1)
+        strict_out.flush()
+        strict_err.flush()
+        console_stream.flush()
+        self.assertIn('Stdout:', out_raw.getvalue().decode('cp1252'))
+        self.assertIn('Stderr:', err_raw.getvalue().decode('cp1252'))
+        self.assertIn('FAIL', console_raw.getvalue().decode('cp1252'))
+        strict_out.close()
+        strict_err.close()
+        console_stream.close()
+
+    def test_non_ascii_test_id_skip_exception_fd_capture_and_warning_on_cp1252(self):
+        raw = BytesIO()
+        stream = TextIOWrapper(raw, encoding='cp1252', errors='strict')
+        runner = RichTestRunner(buffer=True, verbose=True)
+        runner.console.file.close()
+        runner.console = Console(file=stream, width=80)
+
+        class _NonAsciiCases(unittest.TestCase):
+            def test_中文_pass(self):
+                pass
+
+            @unittest.skip("跳过原因: 中文")
+            def test_中文_skip(self):
+                pass
+
+            def test_中文_fail(self):
+                os.write(1, "fd标准输出: 中文\n".encode('utf-8'))
+                os.write(2, "fd错误输出: 中文\n".encode('utf-8'))
+                self.fail("断言失败: 中文")
+
+        suite = unittest.TestSuite([
+            _NonAsciiCases('test_中文_pass'),
+            _NonAsciiCases('test_中文_skip'),
+            _NonAsciiCases('test_中文_fail'),
+        ])
+        result = runner.run(suite)
+        stream.flush()
+        output = raw.getvalue().decode('cp1252')
+        stream.close()
+
+        self.assertEqual(len(result.failures), 1)
+        self.assertEqual(len(result.skipped), 1)
+        self.assertIn('OK', output)
+        self.assertIn('SKIP', output)
+        self.assertIn('FAIL', output)
+        self.assertIn('Captured stdout (fd)', output)
+        self.assertIn('Captured stderr (fd)', output)
+
+        # Also verify WarningCollector.print_warnings on a strict cp1252 sys.stdout
+        warn_raw = BytesIO()
+        warn_stream = TextIOWrapper(warn_raw, encoding='cp1252', errors='strict')
+        wc = WarningCollector()
+        wc.collected = [("警告内容: 中文", RuntimeWarning, "目录/测试.py", 42)]
+        with patch('sys.stdout', warn_stream):
+            wc.print_warnings()
+            warn_stream.flush()
+        warn_output = warn_raw.getvalue().decode('cp1252')
+        warn_stream.close()
+        self.assertIn('Collected Warnings', warn_output)
+        self.assertIn('RuntimeWarning', warn_output)
