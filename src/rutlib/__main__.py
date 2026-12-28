@@ -29,7 +29,19 @@ def find_package_root():
     return path
 
 
+def _configure_stdio():
+    """Ensure stdout/stderr use UTF-8 with replace errors on narrow streams."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass
+
+
 def main():
+    _configure_stdio()
     sys.path.insert(0, find_package_root())
     os.environ['TEST_RUNNER'] = 'rut'
     cli = RutCLI()
